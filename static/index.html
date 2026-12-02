@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Car 590 – Rennes · Fougères</title>
+<style>
+:root{
+  --bg:#f3f1ea; --card:#fff; --ink:#1d2320; --mute:#66706a; --line:#dcd8cc;
+  --brand:#998608; --live:#14804a; --late:#c2410c; --focus:#1d4ed8;
+}
+@media (prefers-color-scheme:dark){
+  :root{--bg:#16190f; --card:#1f2316; --ink:#eef0e4; --mute:#9aa48f; --line:#343a26;
+        --brand:#d4bd2c; --live:#4ade80; --late:#fb923c; --focus:#93c5fd;}
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font:16px/1.4 "Avenir Next","Segoe UI",system-ui,sans-serif;
+  padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+main{max-width:30rem;margin:0 auto;padding:1rem}
+header{display:flex;align-items:center;gap:.75rem;margin:.5rem 0 1.25rem}
+.badge{background:var(--brand);color:#fff;font-weight:800;font-size:1.6rem;
+  padding:.15rem .7rem;border-radius:.5rem;letter-spacing:.02em}
+@media (prefers-color-scheme:dark){.badge{color:#16190f}}
+h1{font-size:1.05rem;margin:0;font-weight:600}
+.dir{display:grid;grid-template-columns:1fr 1fr;gap:.5rem;margin-bottom:.75rem}
+.dir button{padding:.7rem .5rem;border:1.5px solid var(--line);background:var(--card);
+  color:var(--ink);border-radius:.6rem;font:inherit;font-size:.9rem;cursor:pointer}
+.dir button[aria-pressed=true]{border-color:var(--brand);background:var(--brand);color:#fff;font-weight:700}
+@media (prefers-color-scheme:dark){.dir button[aria-pressed=true]{color:#16190f}}
+label{display:block;font-size:.85rem;color:var(--mute);margin-bottom:.25rem}
+select{width:100%;padding:.75rem;font:inherit;border-radius:.6rem;border:1.5px solid var(--line);
+  background:var(--card);color:var(--ink)}
+:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+ul{list-style:none;margin:1.25rem 0 0;padding:0;display:grid;gap:.6rem}
+li{background:var(--card);border:1px solid var(--line);border-radius:.7rem;
+  padding:.8rem 1rem;display:grid;grid-template-columns:1fr auto;gap:.15rem 1rem;align-items:center}
+.mins{font-size:1.9rem;font-weight:800;line-height:1}
+.mins small{font-size:.9rem;font-weight:600;color:var(--mute)}
+.when{text-align:right;font-weight:700;font-variant-numeric:tabular-nums}
+.sub{color:var(--mute);font-size:.85rem}
+.live{color:var(--live);font-weight:700}
+.late{color:var(--late);font-weight:700}
+.theo{color:var(--mute)}
+.state{margin-top:1rem;font-size:.85rem;color:var(--mute)}
+.warn{margin-top:1rem;padding:.7rem .9rem;border-left:4px solid var(--late);
+  background:var(--card);border-radius:.4rem;font-size:.9rem}
+.empty{padding:1.5rem 0;color:var(--mute)}
+</style>
+</head>
+<body>
+<main>
+  <header><span class="badge">590</span><h1>Rennes · Fougères</h1></header>
+  <div class="dir" id="dirs" role="group" aria-label="Direction"></div>
+  <label for="stop">Mon arrêt</label>
+  <select id="stop"></select>
+  <div id="warn"></div>
+  <ul id="list" aria-live="polite"></ul>
+  <p class="state" id="state"></p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const fmt = e => new Date(e*1000).toLocaleTimeString("fr-FR",{hour:"2-digit",minute:"2-digit",timeZone:"Europe/Paris"});
+let meta, dir, timer;
+const store = {get:k=>{try{return localStorage.getItem(k)}catch{return null}},
+               set:(k,v)=>{try{localStorage.setItem(k,v)}catch{}}};
+
+async function init(){
+  try{
+    meta = await (await fetch("/api/meta")).json();
+  }catch(e){ $("state").textContent="Impossible de charger les horaires de la ligne."; return; }
+  dir = store.get("dir");
+  if(!meta.directions.find(d=>d.id===dir)) dir = meta.directions[0].id;
+  $("dirs").innerHTML = "";
+  meta.directions.forEach(d=>{
+    const b = document.createElement("button");
+    b.textContent = d.label; b.dataset.id = d.id;
+    b.onclick = ()=>{ dir=d.id; store.set("dir",dir); buildStops(); };
+    $("dirs").appendChild(b);
+  });
+  buildStops();
+  $("stop").onchange = ()=>{ store.set("stop-"+dir,$("stop").value); load(); };
+  document.addEventListener("visibilitychange",()=>{ if(!document.hidden) load(); });
+}
+
+function buildStops(){
+  document.querySelectorAll("#dirs button").forEach(b=>b.setAttribute("aria-pressed", b.dataset.id===dir));
+  const d = meta.directions.find(x=>x.id===dir);
+  const saved = store.get("stop-"+dir);
+  $("stop").innerHTML = d.stops.slice(0,-1).map(s=>`<option value="${s.id}">${s.name}</option>`).join("");
+  if(saved && d.stops.some(s=>s.id===saved)) $("stop").value = saved;
+  load();
+  clearInterval(timer); timer = setInterval(load, 20000);
+}
+
+async function load(){
+  const stop = $("stop").value;
+  try{
+    const r = await (await fetch(`/api/next?direction=${dir}&stop=${encodeURIComponent(stop)}&limit=6`)).json();
+    render(r);
+  }catch(e){ $("state").textContent = "Connexion perdue, nouvel essai dans quelques secondes."; }
+}
+
+function render(r){
+  const warn = [];
+  if(!r.rt_ok) warn.push("Le temps réel est indisponible : les horaires affichés sont théoriques.");
+  else if(r.rt_age_s>600) warn.push("Le flux temps réel date de "+Math.round(r.rt_age_s/60)+" min : les retards peuvent être périmés.");
+  $("warn").innerHTML = warn.map(w=>`<div class="warn">${w}</div>`).join("");
+  if(!r.departures.length){
+    $("list").innerHTML = `<li class="empty">Aucun départ à venir depuis cet arrêt.</li>`;
+  } else {
+    $("list").innerHTML = r.departures.map(d=>{
+      const m = Math.max(0, Math.round((d.expected - r.now)/60));
+      const delayMin = d.delay_s==null ? null : Math.round(d.delay_s/60);
+      let status;
+      if(!d.live) status = `<span class="theo">Horaire théorique</span>`;
+      else if(delayMin>=2) status = `<span class="late">En direct · +${delayMin} min</span>`;
+      else if(delayMin<=-2) status = `<span class="live">En direct · ${delayMin} min</span>`;
+      else status = `<span class="live">En direct · à l'heure</span>`;
+      const planned = d.live && delayMin && Math.abs(delayMin)>=1 ? ` · prévu ${fmt(d.scheduled)}` : "";
+      return `<li>
+        <div class="mins">${m===0?"À quai":m}${m===0?"":" <small>min</small>"}</div>
+        <div class="when">${fmt(d.expected)}</div>
+        <div class="sub">${status}${planned}</div>
+        <div class="sub" style="text-align:right">vers ${d.to}</div></li>`;
+    }).join("");
+  }
+  $("state").textContent = "Mis à jour à " + fmt(r.now) + ". Actualisation automatique toutes les 20 s.";
+}
+init();
+</script>
+</body>
+</html>
