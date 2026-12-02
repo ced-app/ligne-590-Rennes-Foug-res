@@ -1,4 +1,9 @@
-"""Prochain car BreizhGo 590 (Rennes <-> Fougères) avec horaires temps réel."""
+"""Prochain car BreizhGo 590 (Rennes <-> Fougères) avec horaires temps réel.
+
+Sources (open data Région Bretagne, réseau BreizhGo Car 35) :
+  - GTFS théorique : horaires, arrêts, calendriers
+  - GTFS-RT        : retards / heures de passage prévues en direct
+"""
 import csv
 import io
 import os
@@ -21,8 +26,8 @@ GTFS_RT_URL = os.environ.get(
 )
 LINE = os.environ.get("LINE", "590")
 GTFS_CACHE = os.environ.get("GTFS_CACHE", "gtfs_cache.zip")
-GTFS_MAX_AGE = 12 * 3600
-RT_MAX_AGE = 15
+GTFS_MAX_AGE = 12 * 3600   # on retélécharge les horaires théoriques toutes les 12 h
+RT_MAX_AGE = 15            # on relit le temps réel au plus toutes les 15 s
 TZ = ZoneInfo("Europe/Paris")
 
 app = Flask(__name__, static_folder="static")
@@ -31,6 +36,7 @@ _static = {"loaded_at": 0, "data": None}
 _rt = {"fetched_at": 0, "feed_ts": 0, "trips": {}, "error": None}
 
 
+# ---------- GTFS théorique ----------
 def _read(z, name):
     if name not in z.namelist():
         return []
@@ -79,12 +85,16 @@ def load_static(force=False):
             for c in _read(z, "calendar_dates.txt"):
                 exc[c["service_id"]][c["date"]] = c["exception_type"]
 
+        # Directions : libellé + liste ordonnée d'arrêts (à partir du trajet le plus long)
         directions = {}
         for d in {t.get("direction_id", "0") or "0" for t in trips.values()}:
             ids = [i for i, t in trips.items() if (t.get("direction_id", "0") or "0") == d and st.get(i)]
             if not ids:
                 continue
             best = max(ids, key=lambda i: len(st[i]))
+            heads = defaultdict(int)
+            for i in ids:
+                heads[trips[i].get("trip_headsign", "")] += 1
             last = stops[st[best][-1]["stop_id"]]["stop_name"]
             first = stops[st[best][0]["stop_id"]]["stop_name"]
             directions[d] = {
@@ -112,7 +122,9 @@ def service_active(data, service_id, day):
     return c[day.strftime("%A").lower()] == "1"
 
 
+# ---------- GTFS-RT ----------
 def refresh_rt():
+    """trip_id -> {'updates': {stop_id: (seq, epoch, delay)}, 'seqs': [...]}"""
     with _lock:
         if time.time() - _rt["fetched_at"] < RT_MAX_AGE:
             return
@@ -135,18 +147,20 @@ def refresh_rt():
                 ups.append((u.stop_sequence, u.stop_id, epoch, delay))
             trips[tu.trip.trip_id] = sorted(ups)
         _rt.update(trips=trips, feed_ts=feed.header.timestamp, error=None)
-    except Exception as ex:
+    except Exception as ex:  # le temps réel est optionnel : on retombe sur le théorique
         _rt.update(error=str(ex))
 
 
 def live_departure(rt_updates, stop_id, seq, scheduled_epoch):
+    """Renvoie (epoch, retard_s, 'live'|'theo'). Un arrêt sans mise à jour hérite du
+    retard de la dernière mise à jour précédente (règle GTFS-RT standard)."""
     if not rt_updates:
         return scheduled_epoch, None, "theo"
     for s, sid, epoch, delay in rt_updates:
         if sid == stop_id or (s and s == seq):
             if epoch and abs(epoch - scheduled_epoch) < 6 * 3600:
                 return epoch, epoch - scheduled_epoch, "live"
-            if epoch:
+            if epoch:   # même trip_id mais un autre jour : pas concerné par le temps réel
                 return scheduled_epoch, None, "theo"
             if delay is not None:
                 return scheduled_epoch + delay, delay, "live"
@@ -159,7 +173,7 @@ def live_departure(rt_updates, stop_id, seq, scheduled_epoch):
 
 def compute_departures(data, rt_trips, stop_id, direction, now, limit):
     out = []
-    for offset in (-1, 0, 1):
+    for offset in (-1, 0, 1):   # hier (services > 24h), aujourd'hui, demain
         day = (now + timedelta(days=offset)).date()
         midnight = datetime(day.year, day.month, day.day, tzinfo=TZ)
         for tid, trip in data["trips"].items():
@@ -171,7 +185,7 @@ def compute_departures(data, rt_trips, stop_id, direction, now, limit):
             for idx, row in enumerate(rows):
                 if row["stop_id"] != stop_id:
                     continue
-                if idx == len(rows) - 1:
+                if idx == len(rows) - 1:   # terminus : on ne monte pas ici
                     continue
                 sched = int((midnight + timedelta(seconds=row["dep"])).timestamp())
                 epoch, delay, mode = live_departure(rt_trips.get(tid), stop_id, row["seq"], sched)
@@ -186,6 +200,7 @@ def compute_departures(data, rt_trips, stop_id, direction, now, limit):
     return out[:limit]
 
 
+# ---------- API ----------
 @app.get("/api/meta")
 def meta():
     data = load_static()
