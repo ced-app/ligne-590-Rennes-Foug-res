@@ -62,7 +62,7 @@ li{background:var(--card);border:1px solid var(--line);border-radius:.7rem;
 .step{display:flex;align-items:center;justify-content:center;gap:1rem}
 .step button{width:3rem;font-size:1.3rem;padding:.3rem}
 .step b{font-size:1.5rem;min-width:5rem;text-align:center}
-.send{background:var(--ink);color:var(--bg);border-color:var(--ink);font-weight:700;padding:.7rem}
+.send{background:var(--ink);color:var(--bg);border-color:var(--ink);font-weight:700;padding:.7rem} un
 h2{font-size:.95rem;margin:1.5rem 0 0;color:var(--mute);font-weight:600}
 .toast{margin-top:1rem;padding:.7rem .9rem;border-left:4px solid var(--live);background:var(--card);
   border-radius:.4rem;font-size:.9rem}
@@ -110,9 +110,11 @@ async function init(){
 function buildStops(){
   document.querySelectorAll("#dirs button").forEach(b=>b.setAttribute("aria-pressed", b.dataset.id===dir));
   const d = meta.directions.find(x=>x.id===dir);
-  const saved = store.get("stop-"+dir);
-  $("stop").innerHTML = d.stops.slice(0,-1).map(s=>
-    `<option value="${s.id}">${esc(s.name)}${s.partial?" (certains cars)":""}</option>`).join("");
+  const saved = store.get("stop-"+dir);  const g = {};
+  d.stops.slice(0,-1).forEach(s=>{ const c = s.commune||"Autres arrêts"; (g[c]=g[c]||[]).push(s); });
+  $("stop").innerHTML = Object.entries(g).map(([c,l])=>`<optgroup label="${esc(c)}">`+
+    l.map(s=>`<option value="${s.id}">${esc(s.name)}${s.partial?" (certains cars)":""}</option>`).join("")+
+    `</optgroup>`).join("");
   if(saved && d.stops.some(s=>s.id===saved)) $("stop").value = saved;
   form.open = null;
   load();
