@@ -32,6 +32,7 @@ TZ = ZoneInfo("Europe/Paris")
 REPORT_TTL = 90 * 60
 REPORT_MAX_PER_10MIN = 6
 PARTIAL_RATIO = 0.75
+BUS_FIELD = os.environ.get("BUS_FIELD", "")
 STREET = re.compile(r"\b(rue|avenue|route|place|boulevard|chemin|impasse|allée|zone|za|zac)\b", re.I)
 try:
     with open("stop_labels.json", encoding="utf-8") as _f:
@@ -57,6 +58,15 @@ def _read(z, name):
 def _secs(hms):
     h, m, s = (int(x) for x in hms.split(":"))
     return h * 3600 + m * 60 + s
+
+
+def bus_number(trip):
+    fields = [BUS_FIELD] if BUS_FIELD else ["trip_short_name", "trip_headsign", "block_id"]
+    for f in fields:
+        v = (trip.get(f) or "").strip()
+        if re.fullmatch(r"\d{1,4}", v):
+            return v.zfill(3)
+    return ""
 
 
 def _download_gtfs():
@@ -265,7 +275,7 @@ def compute_departures(data, rt_trips, stop_id, direction, now, limit, vehicles=
                     "delay_s": delay, "mode": mode, "live": mode == "live",
                     "to": stop_label(last, data["stops"]),
                     "vehicle": vehicles.get(tid),
-                    "trip_label": trip.get("trip_short_name") or tid,
+                    "trip_label": bus_number(trip),
                     "stops_left": len(rows) - idx - 1,
                 })
     upcoming = sorted((i for i in items if i["expected"] >= now_ts - 60), key=lambda x: x["expected"])
@@ -348,6 +358,20 @@ def debug_stops():
     ids = {r["stop_id"] for rows in data["st"].values() for r in rows}
     return jsonify([dict(data["stops"][i], label=stop_label(data["stops"][i], data["stops"]))
                     for i in sorted(ids)])
+
+
+@app.get("/api/debug/trips")
+def debug_trips():
+    data = load_static()
+    q = request.args.get("q", "")
+    out = []
+    for tid, t in data["trips"].items():
+        if q and q not in json.dumps(t):
+            continue
+        rows = data["st"].get(tid, [])
+        first = f"{rows[0]['dep'] // 3600:02d}:{rows[0]['dep'] % 3600 // 60:02d}" if rows else None
+        out.append(dict(t, first_dep=first))
+    return jsonify(out[:30])
 
 
 @app.get("/")
