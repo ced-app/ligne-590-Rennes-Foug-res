@@ -5,12 +5,16 @@ Sources (open data Région Bretagne, réseau BreizhGo Car 35) :
   - GTFS-RT        : retards / heures de passage prévues en direct
 """
 import csv
+import hashlib
 import io
+import json
 import os
+import re
+import statistics
 import threading
 import time
 import zipfile
-from collections import defaultdict
+from collections import Counter, defaultdict, deque
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -29,11 +33,22 @@ GTFS_CACHE = os.environ.get("GTFS_CACHE", "gtfs_cache.zip")
 GTFS_MAX_AGE = 12 * 3600   # on retélécharge les horaires théoriques toutes les 12 h
 RT_MAX_AGE = 15            # on relit le temps réel au plus toutes les 15 s
 TZ = ZoneInfo("Europe/Paris")
+REPORT_TTL = 90 * 60        # un signalement d'usager reste valable 90 min
+REPORT_MAX_PER_10MIN = 6    # anti-abus : signalements par personne et par 10 min
+PARTIAL_RATIO = 0.75        # arrêt desservi par moins de 75 % des cars = "certains cars"
+STREET = re.compile(r"\b(rue|avenue|route|place|boulevard|chemin|impasse|allée|zone|za|zac)\b", re.I)
+try:   # corrections manuelles éventuelles : {"stop_id": "Romagné – Centre"}
+    with open("stop_labels.json", encoding="utf-8") as _f:
+        LABEL_OVERRIDES = json.load(_f)
+except Exception:
+    LABEL_OVERRIDES = {}
 
 app = Flask(__name__, static_folder="static")
 _lock = threading.Lock()
 _static = {"loaded_at": 0, "data": None}
-_rt = {"fetched_at": 0, "feed_ts": 0, "trips": {}, "error": None}
+_rt = {"fetched_at": 0, "feed_ts": 0, "trips": {}, "vehicles": {}, "error": None}
+_reports = defaultdict(list)   # (trip_id, date) -> [{seq, delay_s, ts, who}]
+_hits = defaultdict(deque)      # who -> horodatages des signalements
 
 
 # ---------- GTFS théorique ----------
@@ -56,6 +71,37 @@ def _download_gtfs():
         r.raise_for_status()
         with open(GTFS_CACHE, "wb") as f:
             f.write(r.content)
+
+
+def stop_label(s, stops):
+    """Nom complet : commune + nom de l'arrêt quand le GTFS les sépare."""
+    if s["stop_id"] in LABEL_OVERRIDES:
+        return LABEL_OVERRIDES[s["stop_id"]]
+    name = (s.get("stop_name") or "").strip()
+    parent = stops.get(s.get("parent_station") or "") or {}
+    for cand in (s.get("stop_desc"), s.get("commune"), s.get("town_name"),
+                 s.get("zone_name"), parent.get("stop_name")):
+        c = (cand or "").strip()
+        if c and c.lower() not in name.lower() and len(c) <= 40 \
+                and not STREET.search(c) and not any(ch.isdigit() for ch in c):
+            return f"{c} – {name}"
+    return name
+
+
+def ordered_stops(trip_ids, st):
+    """Fusionne les arrêts de tous les cars d'un sens (y compris les directs)."""
+    ids = sorted(trip_ids, key=lambda i: -len(st[i]))
+    order = [r["stop_id"] for r in st[ids[0]]]
+    for i in ids[1:]:
+        prev = None
+        for r in st[i]:
+            sid = r["stop_id"]
+            if sid in order:
+                prev = sid
+                continue
+            order.insert(order.index(prev) + 1 if prev else 0, sid)
+            prev = sid
+    return order
 
 
 def load_static(force=False):
@@ -91,17 +137,13 @@ def load_static(force=False):
             ids = [i for i, t in trips.items() if (t.get("direction_id", "0") or "0") == d and st.get(i)]
             if not ids:
                 continue
-            best = max(ids, key=lambda i: len(st[i]))
-            heads = defaultdict(int)
-            for i in ids:
-                heads[trips[i].get("trip_headsign", "")] += 1
-            last = stops[st[best][-1]["stop_id"]]["stop_name"]
-            first = stops[st[best][0]["stop_id"]]["stop_name"]
+            order = ordered_stops(ids, st)
+            count = Counter(sid for i in ids for sid in {r["stop_id"] for r in st[i]})
             directions[d] = {
                 "id": d,
-                "label": f"{first} → {last}",
-                "stops": [{"id": s["stop_id"], "name": stops[s["stop_id"]]["stop_name"]}
-                          for s in st[best]],
+                "label": f"{stop_label(stops[order[0]], stops)} → {stop_label(stops[order[-1]], stops)}",
+                "stops": [{"id": sid, "name": stop_label(stops[sid], stops),
+                           "partial": count[sid] / len(ids) < PARTIAL_RATIO} for sid in order],
             }
         _static["data"] = dict(trips=trips, stops=stops, st=dict(st), cal=cal,
                                exc=exc, directions=directions)
@@ -124,7 +166,7 @@ def service_active(data, service_id, day):
 
 # ---------- GTFS-RT ----------
 def refresh_rt():
-    """trip_id -> {'updates': {stop_id: (seq, epoch, delay)}, 'seqs': [...]}"""
+    """trip_id -> liste triée de (stop_sequence, stop_id, epoch, retard) ; + n° de véhicule."""
     with _lock:
         if time.time() - _rt["fetched_at"] < RT_MAX_AGE:
             return
@@ -134,19 +176,23 @@ def refresh_rt():
         r.raise_for_status()
         feed = gtfs_realtime_pb2.FeedMessage()
         feed.ParseFromString(r.content)
-        trips = {}
+        trips, vehicles = {}, {}
         for e in feed.entity:
-            if not e.HasField("trip_update"):
-                continue
-            tu = e.trip_update
-            ups = []
-            for u in tu.stop_time_update:
-                ev = u.departure if u.HasField("departure") and u.departure.time else u.arrival
-                epoch = ev.time or None
-                delay = ev.delay if ev.HasField("delay") else None
-                ups.append((u.stop_sequence, u.stop_id, epoch, delay))
-            trips[tu.trip.trip_id] = sorted(ups)
-        _rt.update(trips=trips, feed_ts=feed.header.timestamp, error=None)
+            if e.HasField("trip_update"):
+                tu = e.trip_update
+                ups = []
+                for u in tu.stop_time_update:
+                    ev = u.departure if u.HasField("departure") and u.departure.time else u.arrival
+                    epoch = ev.time or None
+                    delay = ev.delay if ev.HasField("delay") else None
+                    ups.append((u.stop_sequence, u.stop_id, epoch, delay))
+                trips[tu.trip.trip_id] = sorted(ups)
+                if tu.HasField("vehicle"):
+                    vehicles[tu.trip.trip_id] = tu.vehicle.label or tu.vehicle.id or None
+            if e.HasField("vehicle") and e.vehicle.HasField("trip") and e.vehicle.HasField("vehicle"):
+                v = e.vehicle.vehicle
+                vehicles.setdefault(e.vehicle.trip.trip_id, v.label or v.id or None)
+        _rt.update(trips=trips, vehicles=vehicles, feed_ts=feed.header.timestamp, error=None)
     except Exception as ex:  # le temps réel est optionnel : on retombe sur le théorique
         _rt.update(error=str(ex))
 
@@ -171,10 +217,29 @@ def live_departure(rt_updates, stop_id, seq, scheduled_epoch):
     return scheduled_epoch, None, "theo"
 
 
-def compute_departures(data, rt_trips, stop_id, direction, now, limit):
-    out = []
+# ---------- Signalements des usagers ----------
+def crowd_for(trip_id, datestr, target_seq, now_ts):
+    """None = rien ; {'passed': True} = le car a déjà dépassé cet arrêt ;
+    sinon {'delay_s', 'ts', 'n'} : retard signalé à l'arrêt le plus proche en amont."""
+    reps = [r for r in _reports.get((trip_id, datestr), []) if now_ts - r["ts"] < REPORT_TTL]
+    if not reps:
+        return None
+    upstream = [r for r in reps if r["seq"] <= target_seq]
+    if not upstream:
+        return {"passed": True}
+    best = max(r["seq"] for r in upstream)
+    last3 = sorted((r for r in upstream if r["seq"] == best), key=lambda r: r["ts"])[-3:]
+    return {"delay_s": int(statistics.median(r["delay_s"] for r in last3)),
+            "ts": max(r["ts"] for r in last3), "n": len(last3)}
+
+
+def compute_departures(data, rt_trips, stop_id, direction, now, limit, vehicles=None):
+    vehicles = vehicles or {}
+    now_ts = now.timestamp()
+    items = []
     for offset in (-1, 0, 1):   # hier (services > 24h), aujourd'hui, demain
         day = (now + timedelta(days=offset)).date()
+        datestr = day.strftime("%Y%m%d")
         midnight = datetime(day.year, day.month, day.day, tzinfo=TZ)
         for tid, trip in data["trips"].items():
             if (trip.get("direction_id", "0") or "0") != direction:
@@ -183,21 +248,30 @@ def compute_departures(data, rt_trips, stop_id, direction, now, limit):
                 continue
             rows = data["st"].get(tid, [])
             for idx, row in enumerate(rows):
-                if row["stop_id"] != stop_id:
-                    continue
-                if idx == len(rows) - 1:   # terminus : on ne monte pas ici
+                if row["stop_id"] != stop_id or idx == len(rows) - 1:   # pas au terminus
                     continue
                 sched = int((midnight + timedelta(seconds=row["dep"])).timestamp())
+                if abs(sched - now_ts) > 3 * 3600 and offset != 0:
+                    continue
                 epoch, delay, mode = live_departure(rt_trips.get(tid), stop_id, row["seq"], sched)
-                if epoch < now.timestamp() - 60:
-                    continue
-                if mode == "theo" and offset == 0 and sched < now.timestamp() - 60:
-                    continue
-                last = data["stops"][rows[-1]["stop_id"]]["stop_name"]
-                out.append({"trip_id": tid, "scheduled": sched, "expected": epoch,
-                            "delay_s": delay, "live": mode == "live", "to": last})
-    out.sort(key=lambda x: x["expected"])
-    return out[:limit]
+                c = crowd_for(tid, datestr, row["seq"], now_ts)
+                if c and c.get("passed"):
+                    continue    # un usager a signalé le car plus loin : il est déjà passé ici
+                if c and (mode != "live" or c["ts"] > _rt["feed_ts"]):
+                    delay, epoch, mode = c["delay_s"], sched + c["delay_s"], "crowd"
+                last = data["stops"][rows[-1]["stop_id"]]
+                items.append({
+                    "trip_id": tid, "date": datestr, "scheduled": sched, "expected": epoch,
+                    "delay_s": delay, "mode": mode, "live": mode == "live",
+                    "to": stop_label(last, data["stops"]),
+                    "vehicle": vehicles.get(tid),
+                    "trip_label": trip.get("trip_short_name") or tid,
+                    "stops_left": len(rows) - idx - 1,
+                })
+    upcoming = sorted((i for i in items if i["expected"] >= now_ts - 60), key=lambda x: x["expected"])
+    recent = sorted((i for i in items if now_ts - 20 * 60 <= i["expected"] < now_ts - 60),
+                    key=lambda x: -x["expected"])
+    return upcoming[:limit], recent[:3]
 
 
 # ---------- API ----------
@@ -215,14 +289,68 @@ def next_buses():
     data = load_static()
     refresh_rt()
     now = datetime.now(TZ)
-    deps = compute_departures(data, _rt["trips"], stop_id, direction, now, limit)
+    deps, recent = compute_departures(data, _rt["trips"], stop_id, direction, now, limit, _rt["vehicles"])
     age = int(time.time() - _rt["feed_ts"]) if _rt["feed_ts"] else None
     return jsonify({
         "now": int(now.timestamp()),
         "departures": deps,
+        "recent": recent,
         "rt_ok": _rt["error"] is None and _rt["feed_ts"] > 0,
         "rt_age_s": age,
     })
+
+
+def _who():
+    ip = (request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+          or request.remote_addr or "?")
+    return hashlib.sha1(ip.encode()).hexdigest()[:12]
+
+
+@app.post("/api/report")
+def report():
+    """Un usager indique l'avance/le retard d'un car à son arrêt (minutes, + = retard)."""
+    j = request.get_json(silent=True) or {}
+    try:
+        tid, datestr, stop_id = str(j["trip_id"]), str(j["date"]), str(j["stop_id"])
+        dmin = int(j["delay_min"])
+        day = datetime.strptime(datestr, "%Y%m%d")
+    except (KeyError, ValueError, TypeError):
+        return jsonify(error="Signalement invalide."), 400
+    if not -30 <= dmin <= 90:
+        return jsonify(error="Écart trop grand pour être crédible."), 422
+    data = load_static()
+    rows = data["st"].get(tid)
+    row = next((r for r in rows or [] if r["stop_id"] == stop_id), None)
+    if not row:
+        return jsonify(error="Ce car ne dessert pas cet arrêt."), 404
+    midnight = datetime(day.year, day.month, day.day, tzinfo=TZ)
+    sched = int((midnight + timedelta(seconds=row["dep"])).timestamp())
+    now_ts = time.time()
+    if abs(now_ts - (sched + dmin * 60)) > 15 * 60:   # le car doit être là, maintenant
+        return jsonify(error="Cet écart ne correspond pas à l'heure actuelle."), 422
+    who = _who()
+    with _lock:
+        hits = _hits[who]
+        while hits and now_ts - hits[0] > 600:
+            hits.popleft()
+        if len(hits) >= REPORT_MAX_PER_10MIN:
+            return jsonify(error="Trop de signalements, réessaie dans quelques minutes."), 429
+        hits.append(now_ts)
+        lst = _reports[(tid, datestr)]
+        lst[:] = [r for r in lst if not (r["who"] == who and r["seq"] == row["seq"])]
+        lst.append({"seq": row["seq"], "delay_s": dmin * 60, "ts": now_ts, "who": who})
+        for k in [k for k, v in _reports.items() if all(now_ts - r["ts"] > 3 * 3600 for r in v)]:
+            del _reports[k]
+    return jsonify(ok=True)
+
+
+@app.get("/api/debug/stops")
+def debug_stops():
+    """Champs bruts des arrêts de la ligne, pour ajuster les noms si besoin."""
+    data = load_static()
+    ids = {r["stop_id"] for rows in data["st"].values() for r in rows}
+    return jsonify([dict(data["stops"][i], label=stop_label(data["stops"][i], data["stops"]))
+                    for i in sorted(ids)])
 
 
 @app.get("/")
