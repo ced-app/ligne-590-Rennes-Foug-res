@@ -34,7 +34,8 @@ def _same(gtfs_name, official):
 
 
 def enrich(directions, overrides):
-    for d in directions.values():
+    ok = {}
+    for key, d in directions.items():
         stops = d["stops"]
         best = {}
         for table in (TABLE, TABLE[::-1]):
@@ -52,6 +53,7 @@ def enrich(directions, overrides):
                         res[s["id"]] = hits[0]
             if len(res) > len(best):
                 best = res
+        ok[key] = set(best)
         prev = "Autres arrêts"
         for s in stops:
             commune, name = best.get(s["id"], (None, None))
@@ -61,3 +63,14 @@ def enrich(directions, overrides):
                 prev = commune
             s["commune"] = commune or prev
         d["label"] = f"{stops[0]['commune']} → {stops[-1]['commune']}"
+    if len(directions) == 2:
+        ref_key = max(directions, key=lambda k: len(ok[k]))
+        other_key = next(k for k in directions if k != ref_key)
+        ref, other = directions[ref_key], directions[other_key]
+        a, b = ref["stops"][0]["commune"], ref["stops"][-1]["commune"]
+        first, last = other["stops"][0], other["stops"][-1]
+        for stop, commune in ((first, b), (last, a)):
+            if stop["id"] not in ok[other_key]:
+                stop["commune"], stop["name"] = commune, "Gare routière"
+                overrides.setdefault(stop["id"], f"{commune} – Gare routière")
+        other["label"] = f"{b} → {a}"
