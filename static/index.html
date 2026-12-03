@@ -62,7 +62,7 @@ li{background:var(--card);border:1px solid var(--line);border-radius:.7rem;
 .step{display:flex;align-items:center;justify-content:center;gap:1rem}
 .step button{width:3rem;font-size:1.3rem;padding:.3rem}
 .step b{font-size:1.5rem;min-width:5rem;text-align:center}
-.send{background:var(--ink);color:var(--bg);border-color:var(--ink);font-weight:700;padding:.7rem} un
+.send{background:var(--ink);color:var(--bg);border-color:var(--ink);font-weight:700;padding:.7rem}
 h2{font-size:.95rem;margin:1.5rem 0 0;color:var(--mute);font-weight:600}
 .toast{margin-top:1rem;padding:.7rem .9rem;border-left:4px solid var(--live);background:var(--card);
   border-radius:.4rem;font-size:.9rem}
@@ -110,7 +110,8 @@ async function init(){
 function buildStops(){
   document.querySelectorAll("#dirs button").forEach(b=>b.setAttribute("aria-pressed", b.dataset.id===dir));
   const d = meta.directions.find(x=>x.id===dir);
-  const saved = store.get("stop-"+dir);  const g = {};
+  const saved = store.get("stop-"+dir);
+  const g = {};
   d.stops.slice(0,-1).forEach(s=>{ const c = s.commune||"Autres arrêts"; (g[c]=g[c]||[]).push(s); });
   $("stop").innerHTML = Object.entries(g).map(([c,l])=>`<optgroup label="${esc(c)}">`+
     l.map(s=>`<option value="${s.id}">${esc(s.name)}${s.partial?" (certains cars)":""}</option>`).join("")+
@@ -149,7 +150,7 @@ function card(d, now, past){
     : `<div class="mins">${m<=0?"À quai":m}${m<=0?"":" <small>min</small>"}</div>`;
   const dm = d.delay_s==null ? 0 : Math.round(d.delay_s/60);
   const planned = d.mode!=="theo" && dm && Math.abs(dm)>=1 ? ` · prévu ${fmt(d.scheduled)}` : "";
-  const bus = d.vehicle ? `Car n° ${esc(d.vehicle)}` : `Course ${esc(d.trip_label)}`;
+  const bus = d.trip_label ? `Bus n° ${esc(d.trip_label)}` : "Bus";
   const key = d.trip_id+"|"+d.date;
   const open = form.open===key;
   return `<li>
