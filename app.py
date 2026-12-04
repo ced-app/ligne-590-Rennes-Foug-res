@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import requests
+from bus_numbers import BUS
 from communes import enrich
 from flask import Flask, jsonify, request, send_from_directory
 from google.transit import gtfs_realtime_pb2
@@ -32,7 +33,6 @@ TZ = ZoneInfo("Europe/Paris")
 REPORT_TTL = 90 * 60
 REPORT_MAX_PER_10MIN = 6
 PARTIAL_RATIO = 0.75
-BUS_FIELD = os.environ.get("BUS_FIELD", "")
 STREET = re.compile(r"\b(rue|avenue|route|place|boulevard|chemin|impasse|allée|zone|za|zac)\b", re.I)
 try:
     with open("stop_labels.json", encoding="utf-8") as _f:
@@ -43,7 +43,8 @@ except Exception:
 app = Flask(__name__, static_folder="static")
 _lock = threading.Lock()
 _static = {"loaded_at": 0, "data": None}
-_rt = {"fetched_at": 0, "feed_ts": 0, "trips": {}, "vehicles": {}, "error": None}
+_rt = {"fetched_at": 0, "feed_ts": 0, "trips": {}, "vehicles": {}, "cancelled": set(),
+       "skipped": set(), "alerts": [], "error": None}
 _reports = defaultdict(list)
 _hits = defaultdict(deque)
 
@@ -60,13 +61,11 @@ def _secs(hms):
     return h * 3600 + m * 60 + s
 
 
-def bus_number(trip):
-    fields = [BUS_FIELD] if BUS_FIELD else ["trip_short_name", "trip_headsign", "block_id"]
-    for f in fields:
-        v = (trip.get(f) or "").strip()
-        if re.fullmatch(r"\d{1,4}", v):
-            return v.zfill(3)
-    return ""
+def bus_number(trip, rows):
+    if not rows:
+        return ""
+    d = trip.get("direction_id", "0") or "0"
+    return BUS.get(f"{d}|{rows[0]['dep'] // 60}|{rows[-1]['dep'] // 60}", "")
 
 
 def _download_gtfs():
@@ -162,7 +161,7 @@ def load_static(force=False):
                            "partial": count[sid] / len(ids) < PARTIAL_RATIO} for sid in order],
             }
         enrich(directions, LABEL_OVERRIDES)
-        _static["data"] = dict(trips=trips, stops=stops, st=dict(st), cal=cal,
+        _static["data"] = dict(routes=routes, trips=trips, stops=stops, st=dict(st), cal=cal,
                                exc=exc, directions=directions)
         _static["loaded_at"] = time.time()
         return _static["data"]
@@ -191,7 +190,8 @@ def refresh_rt():
         r.raise_for_status()
         feed = gtfs_realtime_pb2.FeedMessage()
         feed.ParseFromString(r.content)
-        trips, vehicles = {}, {}
+        trips, vehicles, cancelled, skipped, alerts = {}, {}, set(), set(), []
+        mine = (_static["data"] or {}).get("routes", set())
         for e in feed.entity:
             if e.HasField("trip_update"):
                 tu = e.trip_update
@@ -202,12 +202,24 @@ def refresh_rt():
                     delay = ev.delay if ev.HasField("delay") else None
                     ups.append((u.stop_sequence, u.stop_id, epoch, delay))
                 trips[tu.trip.trip_id] = sorted(ups)
+                if tu.trip.schedule_relationship == 3:
+                    cancelled.add(tu.trip.trip_id)
+                for u in tu.stop_time_update:
+                    if u.schedule_relationship == 1:
+                        skipped.add((tu.trip.trip_id, u.stop_id))
                 if tu.HasField("vehicle"):
                     vehicles[tu.trip.trip_id] = tu.vehicle.label or tu.vehicle.id or None
+            if e.HasField("alert"):
+                a = e.alert
+                txt = a.header_text.translation[0].text if a.header_text.translation else ""
+                if txt and (not a.informed_entity or any(not i.route_id or i.route_id in mine
+                                                         for i in a.informed_entity)):
+                    alerts.append(txt)
             if e.HasField("vehicle") and e.vehicle.HasField("trip") and e.vehicle.HasField("vehicle"):
                 v = e.vehicle.vehicle
                 vehicles.setdefault(e.vehicle.trip.trip_id, v.label or v.id or None)
-        _rt.update(trips=trips, vehicles=vehicles, feed_ts=feed.header.timestamp, error=None)
+        _rt.update(trips=trips, vehicles=vehicles, cancelled=cancelled, skipped=skipped,
+                   alerts=alerts, feed_ts=feed.header.timestamp, error=None)
     except Exception as ex:
         _rt.update(error=str(ex))
 
@@ -275,7 +287,8 @@ def compute_departures(data, rt_trips, stop_id, direction, now, limit, vehicles=
                     "delay_s": delay, "mode": mode, "live": mode == "live",
                     "to": stop_label(last, data["stops"]),
                     "vehicle": vehicles.get(tid),
-                    "trip_label": bus_number(trip),
+                    "trip_label": bus_number(trip, rows),
+                    "cancelled": tid in _rt["cancelled"] or (tid, stop_id) in _rt["skipped"],
                     "stops_left": len(rows) - idx - 1,
                 })
     upcoming = sorted((i for i in items if i["expected"] >= now_ts - 60), key=lambda x: x["expected"])
@@ -304,6 +317,7 @@ def next_buses():
         "now": int(now.timestamp()),
         "departures": deps,
         "recent": recent,
+        "alerts": _rt["alerts"],
         "rt_ok": _rt["error"] is None and _rt["feed_ts"] > 0,
         "rt_age_s": age,
     })
