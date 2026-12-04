@@ -54,7 +54,7 @@ li{background:var(--card);border:1px solid var(--line);border-radius:.7rem;
   border-radius:.5rem;padding:.45rem .7rem;font:inherit;font-size:.85rem;cursor:pointer}
 .form{border-top:1px dashed var(--line);margin-top:.35rem;padding-top:.6rem;display:grid;gap:.6rem}
 .form .q{font-size:.85rem;color:var(--mute)}
-.seg{display:grid;grid-template-columns:repeat(3,1fr);gap:.4rem}
+.seg{display:grid;grid-template-columns:repeat(2,1fr);gap:.4rem}
 .seg button,.step button,.send{font:inherit;border-radius:.5rem;border:1.5px solid var(--line);
   background:var(--card);color:var(--ink);padding:.55rem .3rem;cursor:pointer;font-size:.85rem}
 .seg button[aria-pressed=true]{background:var(--brand);border-color:var(--brand);color:#fff;font-weight:700}
@@ -67,6 +67,7 @@ h2{font-size:.95rem;margin:1.5rem 0 0;color:var(--mute);font-weight:600}
 .toast{margin-top:1rem;padding:.7rem .9rem;border-left:4px solid var(--live);background:var(--card);
   border-radius:.4rem;font-size:.9rem}
 .toast.err{border-color:var(--late)}
+a{color:var(--ink)}
 </style>
 </head>
 <body>
@@ -81,6 +82,7 @@ h2{font-size:.95rem;margin:1.5rem 0 0;color:var(--mute);font-weight:600}
   <h2 id="rh" hidden>Déjà passés (20 dernières minutes)</h2>
   <ul id="recent"></ul>
   <p class="state" id="state"></p>
+  <p class="state"><a href="https://www.breizhgo.bzh/itineraires-et-horaires/infos-trafic" target="_blank" rel="noopener">Infos trafic BreizhGo (page officielle)</a></p>
 </main>
 <script>
 const $ = id => document.getElementById(id);
@@ -146,31 +148,31 @@ function status(d){
 
 function card(d, now, past){
   const m = Math.round((d.expected - now)/60);
-  const big = past ? `<div class="mins"><small>passé</small></div>`
+  const big = d.cancelled ? `<div class="mins late">Supprimé</div>` : past ? `<div class="mins"><small>passé</small></div>`
     : `<div class="mins">${m<=0?"À quai":m}${m<=0?"":" <small>min</small>"}</div>`;
   const dm = d.delay_s==null ? 0 : Math.round(d.delay_s/60);
   const planned = d.mode!=="theo" && dm && Math.abs(dm)>=1 ? ` · prévu ${fmt(d.scheduled)}` : "";
-  const bus = d.trip_label ? `Bus n° ${esc(d.trip_label)}` : "Bus";
+  const bus = d.trip_label ? `Bus n° ${esc(d.trip_label)} · ` : "";
   const key = d.trip_id+"|"+d.date;
   const open = form.open===key;
   return `<li>
     ${big}
     <div class="when">${fmt(d.expected)}</div>
-    <div class="sub">${status(d)}${planned}</div>
+    <div class="sub">${d.cancelled ? `<span class="late">${d.cancel_source==="users" ? "Signalé supprimé par des usagers" : "Course supprimée par BreizhGo"}</span>` : (d.cancel_reports===1 ? `<span class="late">1 usager signale qu'il n'est pas passé</span><br>` : "")+status(d)+planned}</div>
     <div class="sub" style="text-align:right">vers ${esc(d.to)}</div>
-    <div class="meta">${bus} · ${d.stops_left} arrêt${d.stops_left>1?"s":""} jusqu'au terminus</div>
-    <div class="rep">${open ? formHtml(d,key) :
+    <div class="meta">${bus}${d.stops_left} arrêt${d.stops_left>1?"s":""} jusqu'au terminus</div>
+    <div class="rep">${d.cancelled ? "" : open ? formHtml(d,key) :
       `<button class="open" data-open="${esc(key)}">Signaler avance / retard</button>`}</div>
   </li>`;
 }
 
 function formHtml(d,key){
   const k = form.kind;
-  const seg = [["early","En avance"],["ontime","À l'heure"],["late","En retard"]]
+  const seg = [["early","En avance"],["ontime","À l'heure"],["late","En retard"],["cancel","Pas passé"]]
     .map(([v,t])=>`<button data-kind="${v}" aria-pressed="${k===v}">${t}</button>`).join("");
-  const step = k==="ontime" ? "" : `<div class="step"><button data-step="-1" aria-label="Moins">−</button>
+  const step = (k==="ontime"||k==="cancel") ? "" : `<div class="step"><button data-step="-1" aria-label="Moins">−</button>
     <b>${form.mins} min</b><button data-step="1" aria-label="Plus">+</button></div>`;
-  return `<div class="form"><div class="q">Ce car est passé à mon arrêt…</div>
+  return `<div class="form"><div class="q">${k==="cancel" ? "Ce car n'est pas passé à mon arrêt…" : "Ce car est passé à mon arrêt…"}</div>
     <div class="seg">${seg}</div>${step}
     <button class="send" data-send="${esc(key)}">Envoyer</button></div>`;
 }
@@ -179,7 +181,8 @@ function render(r){
   const warn = [];
   if(!r.rt_ok) warn.push("Le temps réel officiel est indisponible : horaires théoriques ou signalements d'usagers.");
   else if(r.rt_age_s>600) warn.push("Le flux temps réel date de "+Math.round(r.rt_age_s/60)+" min : les retards peuvent être périmés.");
-  $("warn").innerHTML = warn.map(w=>`<div class="warn">${w}</div>`).join("");
+  (r.alerts||[]).forEach(a=>warn.unshift("Info trafic : "+a));
+  $("warn").innerHTML = warn.map(w=>`<div class="warn">${esc(w)}</div>`).join("");
   $("list").innerHTML = r.departures.length ? r.departures.map(d=>card(d,r.now,false)).join("")
     : `<li class="empty">Aucun départ à venir depuis cet arrêt.</li>`;
   $("rh").hidden = !r.recent.length;
@@ -194,12 +197,12 @@ function toast(msg, err){
 
 async function send(key){
   const [trip_id, date] = key.split("|");
-  const delay_min = form.kind==="ontime" ? 0 : (form.kind==="early" ? -form.mins : form.mins);
+  const delay_min = (form.kind==="ontime"||form.kind==="cancel") ? 0 : (form.kind==="early" ? -form.mins : form.mins);
   try{
     const res = await fetch("/api/report",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({trip_id, date, stop_id:$("stop").value, delay_min})});
+      body:JSON.stringify({trip_id, date, stop_id:$("stop").value, delay_min, cancelled:form.kind==="cancel"})});
     const j = await res.json();
-    if(res.ok){ toast("Merci ! Les horaires des arrêts suivants sont mis à jour."); form.open=null; }
+    if(res.ok){ toast(form.kind==="cancel" ? "Merci ! Le car sera marqué supprimé dès que 2 usagers le signalent." : "Merci ! Les horaires des arrêts suivants sont mis à jour."); form.open=null; }
     else toast(j.error || "Envoi impossible.", true);
   }catch(e){ toast("Connexion perdue, réessaie.", true); }
   load();
