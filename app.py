@@ -31,6 +31,7 @@ GTFS_MAX_AGE = 12 * 3600
 RT_MAX_AGE = 15
 TZ = ZoneInfo("Europe/Paris")
 REPORT_TTL = 90 * 60
+CANCEL_MIN_REPORTS = 2
 REPORT_MAX_PER_10MIN = 6
 PARTIAL_RATIO = 0.75
 STREET = re.compile(r"\b(rue|avenue|route|place|boulevard|chemin|impasse|allée|zone|za|zac)\b", re.I)
@@ -47,6 +48,7 @@ _rt = {"fetched_at": 0, "feed_ts": 0, "trips": {}, "vehicles": {}, "cancelled": 
        "skipped": set(), "alerts": [], "error": None}
 _reports = defaultdict(list)
 _hits = defaultdict(deque)
+_cancels = defaultdict(dict)
 
 
 def _read(z, name):
@@ -281,6 +283,8 @@ def compute_departures(data, rt_trips, stop_id, direction, now, limit, vehicles=
                     continue
                 if c and (mode != "live" or c["ts"] > _rt["feed_ts"]):
                     delay, epoch, mode = c["delay_s"], sched + c["delay_s"], "crowd"
+                official = tid in _rt["cancelled"] or (tid, stop_id) in _rt["skipped"]
+                ncancel = sum(1 for ts in _cancels.get((tid, datestr), {}).values() if now_ts - ts < REPORT_TTL)
                 last = data["stops"][rows[-1]["stop_id"]]
                 items.append({
                     "trip_id": tid, "date": datestr, "scheduled": sched, "expected": epoch,
@@ -288,7 +292,9 @@ def compute_departures(data, rt_trips, stop_id, direction, now, limit, vehicles=
                     "to": stop_label(last, data["stops"]),
                     "vehicle": vehicles.get(tid),
                     "trip_label": bus_number(trip, rows),
-                    "cancelled": tid in _rt["cancelled"] or (tid, stop_id) in _rt["skipped"],
+                    "cancelled": official or ncancel >= CANCEL_MIN_REPORTS,
+                    "cancel_source": "official" if official else "users",
+                    "cancel_reports": ncancel,
                     "stops_left": len(rows) - idx - 1,
                 })
     upcoming = sorted((i for i in items if i["expected"] >= now_ts - 60), key=lambda x: x["expected"])
@@ -332,9 +338,10 @@ def _who():
 @app.post("/api/report")
 def report():
     j = request.get_json(silent=True) or {}
+    cancel = bool(j.get("cancelled"))
     try:
         tid, datestr, stop_id = str(j["trip_id"]), str(j["date"]), str(j["stop_id"])
-        dmin = int(j["delay_min"])
+        dmin = 0 if cancel else int(j["delay_min"])
         day = datetime.strptime(datestr, "%Y%m%d")
     except (KeyError, ValueError, TypeError):
         return jsonify(error="Signalement invalide."), 400
@@ -348,7 +355,10 @@ def report():
     midnight = datetime(day.year, day.month, day.day, tzinfo=TZ)
     sched = int((midnight + timedelta(seconds=row["dep"])).timestamp())
     now_ts = time.time()
-    if abs(now_ts - (sched + dmin * 60)) > 15 * 60:
+    if cancel:
+        if not -10 * 60 <= now_ts - sched <= 45 * 60:
+            return jsonify(error="Ce car n'est pas attendu à cette heure."), 422
+    elif abs(now_ts - (sched + dmin * 60)) > 15 * 60:
         return jsonify(error="Cet écart ne correspond pas à l'heure actuelle."), 422
     who = _who()
     with _lock:
@@ -358,11 +368,16 @@ def report():
         if len(hits) >= REPORT_MAX_PER_10MIN:
             return jsonify(error="Trop de signalements, réessaie dans quelques minutes."), 429
         hits.append(now_ts)
-        lst = _reports[(tid, datestr)]
-        lst[:] = [r for r in lst if not (r["who"] == who and r["seq"] == row["seq"])]
-        lst.append({"seq": row["seq"], "delay_s": dmin * 60, "ts": now_ts, "who": who})
+        if cancel:
+            _cancels[(tid, datestr)][who] = now_ts
+        else:
+            lst = _reports[(tid, datestr)]
+            lst[:] = [r for r in lst if not (r["who"] == who and r["seq"] == row["seq"])]
+            lst.append({"seq": row["seq"], "delay_s": dmin * 60, "ts": now_ts, "who": who})
         for k in [k for k, v in _reports.items() if all(now_ts - r["ts"] > 3 * 3600 for r in v)]:
             del _reports[k]
+        for k in [k for k, v in _cancels.items() if all(now_ts - t > 3 * 3600 for t in v.values())]:
+            del _cancels[k]
     return jsonify(ok=True)
 
 
