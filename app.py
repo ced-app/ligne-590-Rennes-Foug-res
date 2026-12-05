@@ -407,6 +407,8 @@ def debug_trips():
 def index():
     return send_from_directory("static", "index.html")
 
+from diagnostic import register
+register(app, load_static, _rt, GTFS_CACHE, LINE, GTFS_RT_URL)
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))
