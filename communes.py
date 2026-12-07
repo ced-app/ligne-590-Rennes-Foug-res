@@ -1,6 +1,10 @@
-"""Commune + arrêt, d'après le tableau officiel BreizhGo (sens Rennes -> Fougères)."""
+"""Commune + arrêt, d'après les fiches horaires officielles BreizhGo (ligne 590)."""
 import re
 import unicodedata
+
+COMMUNES = ["Rennes", "Cesson-Sévigné", "Thorigné-Fouillard", "Liffré", "Gosné",
+            "Saint-Aubin-du-Cormier", "Mézières-sur-Couesnon", "Rives-du-Couesnon",
+            "La Chapelle-Saint-Aubert", "Romagné", "Lécousse", "Fougères"]
 
 TABLE = [
     ("Rennes", "Gare routière"),
@@ -10,7 +14,7 @@ TABLE = [
     ("Liffré", "Le Parc des Étangs"), ("Liffré", "Sévailles"),
     ("Gosné", "Rue Nationale"),
     ("Saint-Aubin-du-Cormier", "La Lisenderie"), ("Saint-Aubin-du-Cormier", "La Chaîne"),
-    ("Saint-Aubin-du-Cormier", "Paillotte"),
+    ("Saint-Aubin-du-Cormier", "Paillotte"), ("Saint-Aubin-du-Cormier", "Collège Sainte-Anne"),
     ("Mézières-sur-Couesnon", "Centre"),
     ("Rives-du-Couesnon", "St-Jean La Juellerie"), ("Rives-du-Couesnon", "St-Jean Centre"),
     ("Rives-du-Couesnon", "St-Marc Le Patis Buret"),
@@ -18,8 +22,11 @@ TABLE = [
     ("Romagné", "Bas du Bourg"), ("Romagné", "Centre"), ("Romagné", "Bonne Fontaine"),
     ("Romagné", "Sainte-Anne"), ("Romagné", "Les Estuaires"),
     ("Lécousse", "Parc"),
-    ("Fougères", "Château"), ("Fougères", "Jean Jaurès"), ("Fougères", "Gare routière"),
+    ("Fougères", "Château"), ("Fougères", "Jean Jaurès"), ("Fougères", "Place Carnot"),
+    ("Fougères", "Gare routière"),
 ]
+STOP = {"de", "des", "du", "la", "le", "les", "l", "d", "au", "aux", "sur", "en"}
+IDX = {c: i for i, c in enumerate(COMMUNES)}
 
 
 def _n(s):
@@ -28,48 +35,66 @@ def _n(s):
     return re.sub(r"[^a-z0-9]+", " ", s).strip()
 
 
-def _same(gtfs_name, official):
-    g, t = _n(gtfs_name), _n(official)
-    return g == t or g.endswith(" " + t)
+def _tok(s):
+    return frozenset(t for t in _n(s).split() if t not in STOP)
+
+
+ENTRIES = [(c, n, _tok(n)) for c, n in TABLE]
+
+
+def _matches(name):
+    gt = _tok(name)
+    hits = [e for e in ENTRIES if e[2] and e[2] <= gt]
+    if not hits:
+        return []
+    top = max(len(e[2]) for e in hits)
+    hits = [e for e in hits if len(e[2]) == top]
+    gn = _n(name)
+    return [e for e in hits if _n(e[0]) in gn] or hits
 
 
 def enrich(directions, overrides):
     ok = {}
     for key, d in directions.items():
         stops = d["stops"]
-        best = {}
-        for table in (TABLE, TABLE[::-1]):
-            j, res = 0, {}
-            for s in stops:
-                for k in range(j, len(table)):
-                    if _same(s["name"], table[k][1]):
-                        res[s["id"]] = table[k]
-                        j = k + 1
-                        break
-            for s in stops:
-                if s["id"] not in res:
-                    hits = [t for t in table if _same(s["name"], t[1])]
-                    if len(hits) == 1:
-                        res[s["id"]] = hits[0]
-            if len(res) > len(best):
-                best = res
-        ok[key] = set(best)
+        res, cands = {}, {}
+        for s in stops:
+            h = _matches(s["name"])
+            if len({(e[0], e[1]) for e in h}) == 1:
+                res[s["id"]] = (h[0][0], h[0][1])
+            elif h:
+                cands[s["id"]] = h
+        base = dict(res)
+
+        def near(i, step):
+            j = i + step
+            while 0 <= j < len(stops):
+                if stops[j]["id"] in base:
+                    return IDX[base[stops[j]["id"]][0]]
+                j += step
+            return None
+
+        for i, s in enumerate(stops):
+            if s["id"] in cands:
+                ref = [x for x in (near(i, -1), near(i, 1)) if x is not None]
+                c = cands[s["id"]]
+                e = min(c, key=lambda e: abs(IDX[e[0]] - sum(ref) / len(ref))) if ref else c[0]
+                res[s["id"]] = (e[0], e[1])
+        ok[key] = set(res)
         prev = "Autres arrêts"
         for s in stops:
-            commune, name = best.get(s["id"], (None, None))
-            if commune:
-                s["name"] = name
-                overrides.setdefault(s["id"], f"{commune} – {name}")
-                prev = commune
-            s["commune"] = commune or prev
+            r = res.get(s["id"])
+            if r:
+                s["name"], prev = r[1], r[0]
+                overrides.setdefault(s["id"], f"{r[0]} – {r[1]}")
+            s["commune"] = prev
         d["label"] = f"{stops[0]['commune']} → {stops[-1]['commune']}"
     if len(directions) == 2:
         ref_key = max(directions, key=lambda k: len(ok[k]))
         other_key = next(k for k in directions if k != ref_key)
         ref, other = directions[ref_key], directions[other_key]
         a, b = ref["stops"][0]["commune"], ref["stops"][-1]["commune"]
-        first, last = other["stops"][0], other["stops"][-1]
-        for stop, commune in ((first, b), (last, a)):
+        for stop, commune in ((other["stops"][0], b), (other["stops"][-1], a)):
             if stop["id"] not in ok[other_key]:
                 stop["commune"], stop["name"] = commune, "Gare routière"
                 overrides.setdefault(stop["id"], f"{commune} – Gare routière")
