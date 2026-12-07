@@ -150,7 +150,7 @@ function status(d){
 function card(d, now, past){
   const m = Math.round((d.expected - now)/60);
   const big = d.cancelled ? `<div class="mins late">Supprimé</div>` : past ? `<div class="mins"><small>passé</small></div>`
-    : `<div class="mins">${m<=0?"À quai":m}${m<=0?"":" <small>min</small>"}</div>`;
+      : `<div class="mins">${m<=0?"À quai":m>=60?Math.floor(m/60)+" h"+(m%60?" "+String(m%60).padStart(2,"0"):""):m}${m<=0||m>=60?"":" <small>min</small>"}</div>`;
   const dm = d.delay_s==null ? 0 : Math.round(d.delay_s/60);
   const planned = d.mode!=="theo" && dm && Math.abs(dm)>=1 ? `<br>Heure initiale ${fmt(d.scheduled)}` : "";
   const bus = d.trip_label ? `Bus n° ${esc(d.trip_label)} · ` : "";
