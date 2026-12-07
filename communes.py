@@ -27,6 +27,8 @@ TABLE = [
 ]
 STOP = {"de", "des", "du", "la", "le", "les", "l", "d", "au", "aux", "sur", "en"}
 IDX = {c: i for i, c in enumerate(COMMUNES)}
+LABELS = {"0": "Rennes → Fougères", "1": "Fougères → Rennes"}
+TERMINI = {"0": ("Rennes", "Fougères"), "1": ("Fougères", "Rennes")}
 
 
 def _n(s):
@@ -81,21 +83,28 @@ def enrich(directions, overrides):
                 e = min(c, key=lambda e: abs(IDX[e[0]] - sum(ref) / len(ref))) if ref else c[0]
                 res[s["id"]] = (e[0], e[1])
         ok[key] = set(res)
-        prev = "Autres arrêts"
         for s in stops:
             r = res.get(s["id"])
             if r:
-                s["name"], prev = r[1], r[0]
+                s["name"] = r[1]
                 overrides.setdefault(s["id"], f"{r[0]} – {r[1]}")
-            s["commune"] = prev
-        d["label"] = f"{stops[0]['commune']} → {stops[-1]['commune']}"
-    if len(directions) == 2:
-        ref_key = max(directions, key=lambda k: len(ok[k]))
-        other_key = next(k for k in directions if k != ref_key)
-        ref, other = directions[ref_key], directions[other_key]
-        a, b = ref["stops"][0]["commune"], ref["stops"][-1]["commune"]
-        for stop, commune in ((other["stops"][0], b), (other["stops"][-1], a)):
-            if stop["id"] not in ok[other_key]:
-                stop["commune"], stop["name"] = commune, "Gare routière"
-                overrides.setdefault(stop["id"], f"{commune} – Gare routière")
-        other["label"] = f"{b} → {a}"
+                s["commune"] = r[0]
+        prev = None
+        for s in stops:
+            if s["id"] in res:
+                prev = s["commune"]
+            elif prev:
+                s["commune"] = prev
+        nxt = None
+        for s in reversed(stops):
+            if s["id"] in res:
+                nxt = s["commune"]
+            elif "commune" not in s:
+                s["commune"] = nxt or "Autres arrêts"
+        ends = TERMINI.get(key)
+        if ends:
+            for stop, commune in ((stops[0], ends[0]), (stops[-1], ends[1])):
+                if stop["id"] not in res:
+                    stop["commune"], stop["name"] = commune, "Gare routière"
+                    overrides.setdefault(stop["id"], f"{commune} – Gare routière")
+        d["label"] = LABELS.get(key, f"{stops[0]['commune']} → {stops[-1]['commune']}")
